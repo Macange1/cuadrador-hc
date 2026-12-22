@@ -2165,7 +2165,7 @@ const C = {
 /* Orden importa: la primera regla que coincide gana. num=true -> agrega (n) al nombre. */
 const FORMS = [
   { re: /^ORDEN (DE )?PATOLOGIA|^INFORME ?PATOLOGIA/, skip: 'Patologia (013): la macro de segmentar no lo usa' },
-  { re: /^CONSENT|^CONST|^REV[A-Z]*SO\s?\d*$/, skip: 'Consentimiento (024): la macro de segmentar no lo usa' },
+  { re: /^CONSENT|^CONST|^REV[A-Z]*SO\s?\d*$/, code: 'D_ANEXOS', name: '', anexo: true },
   { re: /^INGRESO/, code: C['001'], name: 'ADMISIÓN' },
   { re: /^EGRESO/, code: C['001'], name: 'EGRESO' },
   { re: /^ANA\d|^ANAM|^ANM/, code: C['003'], name: 'HOSPITALIZACIÓN - ANAMNESIS', alt2: 'HOSPITALIZACIÓN - EXAMEN FÍSICO Y PRESCRIPCIONES', num: true },
@@ -2317,6 +2317,7 @@ function analyzeSheet(recs, sstr, xfVisible) {
   }
   // marca ya existente: texto de marca en las últimas filas
   for (const [r, c, t] of info.texts) if (r >= info.rwMac - 10 && MARK_RE.test(t)) { info.markFound = true; break; }
+  for (const [r, c, t] of info.texts) if (r >= info.rwMac - 10 && /D_ANEXOS/i.test(t)) { info.hasAnexo = true; break; }
   // extensión real del contenido
   let mr = info.maxRow, mc = info.maxCol;
   for (const [r1, r2, c1, c2] of info.merges) { if (info.content.has(r1 * 65536 + c1)) { if (r2 > mr) mr = r2; if (c2 > mc) mc = c2; } }
@@ -2500,7 +2501,7 @@ function process(bytes, optIn, onProgress) {
       }
       // --- área de impresión: recalcular con el contenido real ---
       if (opt.setPage && printNames.has(n)) {
-        const nd = printNames.get(n), willMark = f && !f.skip && !info.markFound && opt.writeMarks;
+        const nd = printNames.get(n), willMark = f && !f.skip && !(f.anexo ? info.hasAnexo : info.markFound) && opt.writeMarks;
         const oldR = U16(nd, 21), oldC = U16(nd, 25) & 255, mk = (willMark && info.rwMac <= info.extRow + 3) ? info.rwMac : 0;
         const endRow = Math.max(oldR, info.maxRow, mk), endCol = Math.max(oldC, info.maxCol);
         P16(nd, 19, 0); P16(nd, 21, Math.min(endRow, 65535)); P16(nd, 23, 0); P16(nd, 25, Math.min(endCol, 255));
@@ -2510,7 +2511,7 @@ function process(bytes, optIn, onProgress) {
       // --- marca ---
       if (!f) { rep.mark = 'hoja no reconocida'; report.unrecognized.push(d.name); }
       else if (f.skip) { rep.mark = 'no se marca: ' + f.skip; report.skipped.push(d.name + ' (' + f.skip + ')'); }
-      else if (info.markFound) { rep.mark = 'ya tenía marca'; }
+      else if (f.anexo ? info.hasAnexo : info.markFound) { rep.mark = 'ya tenía marca'; }
       else if (opt.writeMarks) {
         const R = info.rwMac;
         const lastDb = (() => { for (let k = recs.length - 1; k >= 0; k--) if (recs[k].id === ID.DBCELL) return k; return -1; })();
@@ -2654,6 +2655,7 @@ function analyzeSheetXml(xml, sst, styles, drawingAnchors) {
   }
   info.rwMac = info.maxRowNum;
   for (const [r, c, t] of info.texts) if (r >= info.rwMac - 10 && E.MARK_RE.test(t)) { info.markFound = true; break; }
+  for (const [r, c, t] of info.texts) if (r >= info.rwMac - 10 && /D_ANEXOS/i.test(t)) { info.hasAnexo = true; break; }
   let mr = info.maxRow, mc = info.maxCol;
   for (const [r1, r2, c1, c2] of info.merges) if (info.content.has(r1 * 65536 + c1)) { if (r2 > mr) mr = r2; if (c2 > mc) mc = c2; }
   for (const [r1, c1, r2, c2] of info.anchors) { if (r2 > mr) mr = r2; if (c2 > mc) mc = c2; }
@@ -2742,7 +2744,7 @@ function processXlsx(bytes, optIn) {
     let mark = null;
     if (!f) { rep.mark = 'hoja no reconocida'; report.unrecognized.push(name); }
     else if (f.skip) { rep.mark = 'no se marca: ' + f.skip; report.skipped.push(name + ' (' + f.skip + ')'); }
-    else if (info.markFound) rep.mark = 'ya tenía marca';
+    else if (f.anexo ? info.hasAnexo : info.markFound) rep.mark = 'ya tenía marca';
     else if (opt.writeMarks && info.rwMac < 1048575) {
       const text2 = E.labelFor(f, name, counters);
       mark = { row: info.rwMac, code: f.code, name: text2, col2: Math.max(2, Math.round(Math.max(info.extCol, 3) * 0.55)) };
