@@ -112,7 +112,7 @@
       <label class="opt">Alto:
         <select id="height">
           <option value="auto" selected>Automático: 1 página si la letra no baja del mínimo; si no, varias</option>
-          <option value="one">Siempre 1 página</option>
+          <option value="one" selected>Siempre 1 página</option>
           <option value="wide">Solo ajustar el ancho (varias páginas hacia abajo)</option>
         </select></label>
       <label class="opt">Escala mínima: <input type="number" id="minScale" min="30" max="100" value="60"> %</label>
@@ -2184,7 +2184,8 @@ const FORMS = [
   { re: /^POS(T|ANE)/, code: C['019'], name: 'CUIDADOS POSTANESTÉSICO', num: true },
   { re: /^SIGNOS/, code: C['020'], name: 'CONSTANTES VITALES / BALANCE HÍDRICO', num: true },
   { re: /^ADMINISTR/, code: C['022'], name: 'ADMINISTRACIÓN DE MEDICAMENTOS', num: true },
-  { re: /^(INF\.? ?ENF|ENFERMERIA|HOJA DE GASTO|HG\b|CIRUGIA SEGURA|CIRGUA SEGURA|CIRU_?SEGU)/, code: C['D'], name: '' }
+  { re: /^(CIRUGIA SEGURA|CIRGUA SEGURA|CIRU_?SEGU)/, code: C['D'], name: '', anexo: true },
+  { re: /^(INF\.? ?ENF|ENFERMERIA|HOJA DE GASTO|HG\b)/, code: C['D'], name: '' }
 ];
 /* Respaldo por el título impreso en el formulario (si el nombre de la hoja no sirve). */
 const TITLES = [
@@ -2324,7 +2325,21 @@ function analyzeSheet(recs, sstr, xfVisible) {
   for (const [r1, c1, r2, c2] of info.anchors) { if (r2 > mr) mr = r2; if (c2 > mc) mc = c2; }
   if (info.styledMaxRow > mr) mr = info.styledMaxRow; if (info.styledMaxCol > mc) mc = info.styledMaxCol;
   info.extRow = mr; info.extCol = mc;
+  computeTrim(info);
   return info;
+}
+
+function computeTrim(info) {
+  const markRows = new Set(); for (const [r, c, t] of info.texts) if (MARK_RE.test(t)) markRows.add(r);
+  let last = -1; for (const k of info.content) { const r = Math.floor(k / 65536); if (!markRows.has(r) && r > last) last = r; }
+  if (last < 0 || info.rwMac - 1 - last <= 25) return;
+  let cut = last + 4;
+  for (const [r1, r2] of info.merges) if (r1 <= last && r2 < last + 40 && r2 > cut) cut = r2;
+  for (const [r1, c1, r2] of info.anchors) if (r1 <= last && r2 < last + 40 && r2 > cut) cut = r2;
+  info.trim = { cut, last };
+  info.extRow = Math.min(info.extRow, cut); if (info.styledMaxRow > cut) info.styledMaxRow = cut;
+  info.markFound = info.texts.some(([r, c, t]) => r <= cut && MARK_RE.test(t));
+  info.hasAnexo = info.texts.some(([r, c, t]) => r <= cut && /D_ANEXOS/i.test(t));
 }
 
 function measure(info) {
@@ -2364,7 +2379,7 @@ function loadWorkbookStream(bytes) {
 }
 
 function analyze(bytes, optIn) {
-  const opt = Object.assign({ paper: 9, minScale: 0.6, height: 'auto', onlyVisible: true, writeMarks: true }, optIn || {});
+  const opt = Object.assign({ paper: 9, minScale: 0.6, height: 'one', onlyVisible: true, writeMarks: true }, optIn || {});
   const { stream } = loadWorkbookStream(bytes);
   const g = readStructure(stream);
   const sheets = g.sheets.map(sh => describe(sh, g, opt));
@@ -2450,7 +2465,7 @@ function makeLabel(row, col, ixfe, text) {
 }
 
 function process(bytes, optIn, onProgress) {
-  const opt = Object.assign({ paper: 9, minScale: 0.6, height: 'auto', writeMarks: true, setPage: true }, optIn || {});
+  const opt = Object.assign({ paper: 9, minScale: 0.6, height: 'one', writeMarks: true, setPage: true }, optIn || {});
   const { cfb, entry, stream } = loadWorkbookStream(bytes);
   const work = new Uint8Array(stream); // copia editable
   const g = readStructure(work);
@@ -2498,6 +2513,39 @@ function process(bytes, optIn, onProgress) {
           rep.page = (plan.landscape ? 'horizontal' : 'vertical') + ', ancho 1 pág, alto ' + (plan.fitH === 1 ? '1 pág' : 'auto') + ', ~' + Math.round(plan.scale * 100) + '%';
           report.pagesSet++;
         } else { rep.page = 'sin registros de página (no se tocó)'; }
+      }
+      // --- recorte de filas sobrantes (se borran bloques enteros de filas; las filas del último bloque se ocultan) ---
+      if (info.trim && opt.setPage) {
+        const cut = info.trim.cut; const blocks = []; let cur = null;
+        recs.forEach((r, i) => {
+          if (r.id === ID.ROW) { if (!cur) cur = { start: i, rows: [] }; cur.rows.push(U16(r.data, 0)); }
+          else if (r.id === ID.DBCELL && cur) { cur.end = i; blocks.push(cur); cur = null; }
+        });
+        const keep = blocks.filter(b => b.rows[0] <= cut), drop = blocks.filter(b => b.rows[0] > cut);
+        const idxR = recs.find(r => r.id === ID.INDEX), dimR = recs.find(r => r.id === ID.DIM);
+        if (keep.length && drop.length && idxR && dimR && idxR.data.length >= 16 + 4 * blocks.length) {
+          const newRw = Math.max(...keep[keep.length - 1].rows) + 1;
+          for (let i = keep[keep.length - 1].start; i < keep[keep.length - 1].end; i++) {
+            const r = recs[i]; if (r.id === ID.ROW && U16(r.data, 0) > cut) { r.data = new Uint8Array(r.data); P16(r.data, 12, U16(r.data, 12) | 0x20); }
+          }
+          const nd = new Uint8Array(16 + 4 * keep.length); nd.set(idxR.data.subarray(0, nd.length)); P32(nd, 8, newRw); idxR.data = nd;
+          dimR.data = new Uint8Array(dimR.data); P32(dimR.data, 4, newRw);
+          const ds = drop[0].start, de = drop[drop.length - 1].end;
+          recs.splice(ds, de - ds + 1);
+          // celdas combinadas fuera del recorte
+          for (let i = recs.length - 1; i >= 0; i--) {
+            if (recs[i].id !== 0xE5) continue;
+            const d0 = recs[i].data, n0 = U16(d0, 0), ks = [];
+            for (let k = 0; k < n0; k++) if (U16(d0, 2 + 8 * k) <= cut) ks.push(k);
+            if (ks.length === n0) continue;
+            if (!ks.length) { recs.splice(i, 1); continue; }
+            const nd2 = new Uint8Array(2 + 8 * ks.length); P16(nd2, 0, ks.length);
+            ks.forEach((k, j) => nd2.set(d0.subarray(2 + 8 * k, 10 + 8 * k), 2 + 8 * j));
+            recs[i].data = nd2;
+          }
+          info.rwMac = newRw; rep.recorte = 'filas sobrantes borradas';
+          report.trimmed = (report.trimmed || 0) + 1;
+        }
       }
       // --- área de impresión: recalcular con el contenido real ---
       if (opt.setPage && printNames.has(n)) {
@@ -2661,7 +2709,21 @@ function analyzeSheetXml(xml, sst, styles, drawingAnchors) {
   for (const [r1, c1, r2, c2] of info.anchors) { if (r2 > mr) mr = r2; if (c2 > mc) mc = c2; }
   if (info.styledMaxRow > mr) mr = info.styledMaxRow; if (info.styledMaxCol > mc) mc = info.styledMaxCol;
   info.extRow = mr; info.extCol = mc;
+  computeTrim(info);
   return info;
+}
+
+function computeTrim(info) {
+  const MR = E.MARK_RE; const markRows = new Set(); for (const [r, c, t] of info.texts) if (MR.test(t)) markRows.add(r);
+  let last = -1; for (const k of info.content) { const r = Math.floor(k / 65536); if (!markRows.has(r) && r > last) last = r; }
+  if (last < 0 || info.rwMac - 1 - last <= 25) return;
+  let cut = last + 4;
+  for (const [r1, r2] of info.merges) if (r1 <= last && r2 < last + 40 && r2 > cut) cut = r2;
+  for (const [r1, c1, r2] of info.anchors) if (r1 <= last && r2 < last + 40 && r2 > cut) cut = r2;
+  info.trim = { cut, last }; info.rwMac = cut + 1;
+  info.extRow = Math.min(info.extRow, cut); if (info.styledMaxRow > cut) info.styledMaxRow = cut;
+  info.markFound = info.texts.some(([r, c, t]) => r <= cut && MR.test(t));
+  info.hasAnexo = info.texts.some(([r, c, t]) => r <= cut && /D_ANEXOS/i.test(t));
 }
 
 function drawingAnchorsFor(files, sheetPath) {
@@ -2681,8 +2743,16 @@ function drawingAnchorsFor(files, sheetPath) {
   return out;
 }
 
-function patchSheetXml(xml, plan, opt, mark) {
+function patchSheetXml(xml, plan, opt, mark, trim) {
   let x = xml;
+  if (trim && opt.setPage) {
+    const c1 = trim.cut + 1;
+    x = x.replace(/<row\b[^>]*?\br="(\d+)"[^>]*?(?:\/>|>[\s\S]*?<\/row>)/g, (m, r) => (+r > c1 ? '' : m));
+    let n = 0;
+    x = x.replace(/<mergeCell\b[^>]*?ref="[A-Z]+(\d+):[A-Z]+(\d+)"[^>]*?\/>/g, (m, a) => { if (+a > c1) return ''; n++; return m; });
+    x = n ? x.replace(/<mergeCells\b[^>]*?>/, '<mergeCells count="' + n + '">') : x.replace(/<mergeCells\b[^>]*?>\s*<\/mergeCells>/, '');
+    x = x.replace(/<dimension\s+ref="([A-Z]+)(\d+):([A-Z]+)(\d+)"\s*\/>/, (m, a, b, c, d) => '<dimension ref="' + a + b + ':' + c + Math.min(+d, c1) + '"/>');
+  }
   if (opt.setPage) {
     // sheetPr / fitToPage
     const open = /<worksheet\b[^>]*>/.exec(x);
@@ -2720,7 +2790,7 @@ function patchSheetXml(xml, plan, opt, mark) {
 }
 
 function processXlsx(bytes, optIn) {
-  const opt = Object.assign({ paper: 9, minScale: 0.6, height: 'auto', writeMarks: true, setPage: true }, optIn || {});
+  const opt = Object.assign({ paper: 9, minScale: 0.6, height: 'one', writeMarks: true, setPage: true }, optIn || {});
   const files = fflate.unzipSync(bytes);
   const wbx = text(files, 'xl/workbook.xml'); if (!wbx) throw new Error('No es un libro de Excel válido.');
   const report = { sheets: [], marksWritten: 0, pagesSet: 0, ignoredHidden: 0, ignoredEmpty: 0, unrecognized: [], skipped: [] };
@@ -2751,7 +2821,7 @@ function processXlsx(bytes, optIn) {
       rep.mark = f.code + (text2 ? '  |  ' + text2 : '') + '  (' + f.by + ')'; report.marksWritten++;
     }
     if (opt.setPage) { rep.page = (plan.landscape ? 'horizontal' : 'vertical') + ', ancho 1 pág, alto ' + (plan.fitH === 1 ? '1 pág' : 'auto') + ', ~' + Math.round(plan.scale * 100) + '%'; report.pagesSet++; }
-    edits[target] = patchSheetXml(xml, plan, opt, mark);
+    edits[target] = patchSheetXml(xml, plan, opt, mark, info.trim);
     areas.set(sIdx, { name, endRow: Math.max(info.extRow, mark ? info.rwMac : 0), endCol: Math.max(info.extCol, 3) });
   }
   if (opt.setPage && areas.size) {
